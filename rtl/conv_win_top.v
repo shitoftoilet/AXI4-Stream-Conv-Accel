@@ -1,0 +1,126 @@
+//=============================================================================
+// conv_win_top.v  --  AXI4-Stream 3x3 卷积加速器（滑窗架构顶层）
+//-----------------------------------------------------------------------------
+// 架构：
+//
+//   s_axis ──► [输入 FIFO] ──► [行缓冲 3x3] ──► [9 点 MAC] ──► [输出 FIFO] ──► m_axis
+//     8bit                       3 行历史          加法树+饱和        16bit
+//
+// 接口约定（上游必须遵守，否则结果不对）：
+//   § 权重：单独一条 AXI-Lite 风格的总线太多余，这里用**寄存器输入**，
+//          即 w_* 端口由顶层 TB 或 SoC 的寄存器接口驱动。
+//          理由：权重只在帧开始时装载一次，不需要高速通路，
+//                用 AXI-Stream 送权重反而要额外做帧解析状态机。
+//                面试时这是可以主动讲的权衡点。
+//
+//   § 像素：AXI-Stream，8 bit，光栅顺序
+//           **上游负责补边**：每行开头 2 个 0、行尾 2 个 0，
+//           图像上方 2 行 0、下方 2 行 0。
+//           这样行缓冲内部不需要任何边界状态机，逻辑最简。
+//           TLAST 标记"一行结束"（每个 TLAST 对应一行最后一个像素）。
+//
+// 输出约定：
+//   m_axis_tdata 16 bit 有符号卷积结果
+//   m_axis_tlast 标记一个**输出行**的结束
+//   有效输出 = 每行的 (IMG_W - 2) 个结果
+//
+// 参数：
+//   IMG_W  = 送数时每行像素个数（含左右补边）→ 输出每行 IMG_W - 2 个
+//   PIPE   = 1 启用乘法后流水线（时序优化），0 为纯组合（对比用）
+//=============================================================================
+`timescale 1ns / 1ps
+
+module conv_win_top #(
+    parameter A_W   = 8,
+    parameter W_W   = 8,
+    parameter ACC_W = 20,
+    parameter Y_W   = 16,
+    parameter IMG_W = 32,          // 每行像素数（含左右补边）
+    parameter IMG_H = 16,          // 总行数（含上下补边）
+    parameter PAD_T = 2,
+    parameter PAD_B = 2,
+    parameter CW    = 8,
+    parameter PIPE  = 1,
+    parameter LB_OUT_REG = 1,      // 行缓冲输出打一拍（时序优化）
+    parameter MAC_IN_REG = 1,      // MAC 输入打一拍（时序优化 + 助 DSP 推断）
+    parameter MAC_OUT_REG = 1      // MAC 饱和结果打一拍（切断到输出端口的长路径）
+) (
+    input  wire            clk,
+    input  wire            rst_n,
+
+    // ---- 权重（装载一次，软件/寄存器接口驱动）---------------------------
+    input  wire [9*W_W-1:0] w_in,
+
+    // ---- 像素输入 AXI4-Stream --------------------------------------------
+    input  wire             s_axis_tvalid,
+    output wire             s_axis_tready,
+    input  wire [A_W-1:0]   s_axis_tdata,
+    input  wire             s_axis_tlast,
+
+    // ---- 卷积结果输出 AXI4-Stream ----------------------------------------
+    output wire             m_axis_tvalid,
+    input  wire             m_axis_tready,
+    output wire [Y_W-1:0]   m_axis_tdata,
+    output wire             m_axis_tlast
+);
+
+    //=========================================================================
+    // 行缓冲
+    //=========================================================================
+    wire              win_valid;
+    wire [9*A_W-1:0]  win;
+    wire              win_last;
+
+    line_buffer_3x3 #(
+        .A_W    (A_W),
+        .IMG_W  (IMG_W),
+        .IMG_H  (IMG_H),
+        .PAD_T  (PAD_T),
+        .PAD_B  (PAD_B),
+        .CW     (CW),
+        .OUT_REG(LB_OUT_REG)
+    ) u_lb (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .s_valid  (s_axis_tvalid & s_axis_tready),
+        .s_last   (s_axis_tlast),
+        .s_pixel  (s_axis_tdata),
+        .win_valid(win_valid),
+        .win      (win),
+        .win_last (win_last)
+    );
+
+    //-------------------------------------------------------------------------
+    // 行缓冲是组合读，所以 s_axis_tready 直接接 1：内部无排队
+    //   这意味着阵列必须每拍都能吞掉一个像素——本架构满足（吞吐 1/拍）。
+    //   若以后加了多级流水线导致反压，这里要改成带 FIFO 的版本。
+    //-------------------------------------------------------------------------
+    assign s_axis_tready = 1'b1;
+
+    //=========================================================================
+    // 9 点 MAC
+    //=========================================================================
+    conv_mac_3x3 #(
+        .A_W    (A_W),
+        .W_W    (W_W),
+        .ACC_W  (ACC_W),
+        .Y_W    (Y_W),
+        .PIPE   (PIPE),
+        .IN_REG (MAC_IN_REG),
+        .OUT_REG(MAC_OUT_REG)
+    ) u_mac (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .in_valid (win_valid),
+        .window   (win),
+        .weight   (w_in),
+        .in_last  (win_last),
+        .out_valid(m_axis_tvalid),
+        .out_value(m_axis_tdata),
+        .out_last (m_axis_tlast)
+    );
+
+    // 输出侧反压处理：本设计假设下游一直就绪（TB 中 m_axis_tready=1）。
+    // 若需要支持反压，在 MAC 后面接 axis_data_fifo（见 rtl/axis_data_fifo.v）。
+
+endmodule

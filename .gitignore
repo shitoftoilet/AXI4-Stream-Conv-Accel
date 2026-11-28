@@ -1,0 +1,23 @@
+# Vivado 工程产物（可完全由 run_sim.tcl / run_synth.tcl 重建）
+build/
+*.wdb
+*.jou
+*.log
+*.Xil
+.xsim/
+xsim.dir/
+*.dcp
+*.bit
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Vivado 运行时自动生成的报告
+dfx_runtime.txt
