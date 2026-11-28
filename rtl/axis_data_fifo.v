@@ -1,5 +1,5 @@
 //=============================================================================
-// axis_data_fifo.v  --  轻量 AXI4-Stream FIFO（同步，单时钟）
+// axis_data_fifo.v  --  轻量 AXI4-Stream FIFO（同步，单时钟，寄存输出）
 //-----------------------------------------------------------------------------
 // 为什么需要 FIFO（面试常问，四个理由，别只说「速率不匹配」）：
 //   1. 打断 valid/ready 组合路径，避免长组合链 / 组合环
@@ -11,7 +11,17 @@
 //   D_out >= R_out * T_backpressure
 //   例：每拍 3 个 16bit 输出、反压 256 拍 -> 需要 >= 768 深度
 //
-// 实现：简单环形缓冲 + 计数。做了「同时读写」的吞吐优化。
+// 实现要点（v2）：RAM 采用「组合读」，但读出的数据先打一拍再送端口
+//   —— 这就是 AXI-Stream 里的 first-word-fall-through + 输出寄存器。
+//   为什么必须打这一拍：综合后最差路径就是
+//     mem_d_reg -> 16:1 读 mux -> m_axis_tdata 端口（约 10.2 ns，WNS -0.18 ns）
+//   RAM 读 + 大 mux 直接怼到输出口，100 MHz 收不住。
+//   打了这一拍之后路径变成「RAM 读 -> 寄存器」，端口上是纯 FF 输出。
+//
+//   拍数不会掉：下游 ready 的同一拍就从 RAM 里补下一个数进输出寄存器
+//   （read-during-pop），稳态仍是 1 word/cycle。
+//
+// 容量：RAM DEPTH 个字 + 输出寄存器 1 个字 = DEPTH+1
 //=============================================================================
 `timescale 1ns / 1ps
 
@@ -37,41 +47,73 @@ module axis_data_fifo #(
 
     // 状态（便于 TB 观察与调试，可不接）
     output wire            full,
-    output wire            empty
+    output wire            empty,
+    output wire [AW:0]     level       // 当前占用深度（0..DEPTH+1），上层用它做提前反压
 );
+
+    localparam CAP = DEPTH + 1;        // RAM + 输出寄存器
 
     reg [DW-1:0] mem_d [0:DEPTH-1];
     reg          mem_l [0:DEPTH-1];
 
     reg [AW-1:0] wp, rp;
-    reg [AW:0]   cnt;              // 多 1 bit 表示满
+    reg [AW:0]   cnt;              // 仅统计 RAM 里的字数
 
-    assign full          = (cnt == DEPTH[AW:0]);
-    assign empty         = (cnt == {(AW+1){1'b0}});
+    reg [DW-1:0] dout_q;           // 输出寄存器（端口直接由它驱动）
+    reg          dlast_q;
+    reg          ovalid;           // 输出寄存器里是否有有效数据
+
+    wire [AW:0]  level_i = cnt + {{AW{1'b0}}, ovalid};
+
+    assign level         = level_i;
+    assign full          = (level_i == CAP[AW:0]);
+    assign empty         = (level_i == {(AW+1){1'b0}});
     assign s_axis_tready = ~full;
-    assign m_axis_tvalid = ~empty;
-    assign m_axis_tdata  = mem_d[rp];
-    assign m_axis_tlast  = mem_l[rp];
+    assign m_axis_tvalid = ovalid;
+    assign m_axis_tdata  = dout_q;
+    assign m_axis_tlast  = dlast_q;
 
     wire wr_en = s_axis_tvalid & s_axis_tready;
-    wire rd_en = m_axis_tvalid & m_axis_tready;
+
+    // 输出级是否被取走 / 是否能补新数
+    wire take  = ovalid & m_axis_tready;
+    wire load  = (cnt != {(AW+1){1'b0}}) & (~ovalid | m_axis_tready);
+
+    // RAM 写
+    always @(posedge clk) begin
+        if (wr_en) begin
+            mem_d[wp] <= s_axis_tdata;
+            mem_l[wp] <= s_axis_tlast;
+        end
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            wp  <= {AW{1'b0}};
-            rp  <= {AW{1'b0}};
-            cnt <= {(AW+1){1'b0}};
+            wp      <= {AW{1'b0}};
+            rp      <= {AW{1'b0}};
+            cnt     <= {(AW+1){1'b0}};
+            ovalid  <= 1'b0;
+            dout_q  <= {DW{1'b0}};
+            dlast_q <= 1'b0;
         end else begin
-            if (wr_en) begin
-                mem_d[wp] <= s_axis_tdata;
-                mem_l[wp] <= s_axis_tlast;
-                wp        <= wp + 1'b1;
+            if (wr_en) wp <= wp + 1'b1;
+
+            if (load) begin
+                dout_q  <= mem_d[rp];
+                dlast_q <= mem_l[rp];
+                rp      <= rp + 1'b1;
             end
-            if (rd_en) begin
-                rp <= rp + 1'b1;
-            end
-            // 计数：+1 / -1 / 0
-            case ({wr_en, rd_en})
+
+            // ovalid：取走且没补上新数 -> 空；补上新数（含同时取走）-> 满
+            case ({take, load})
+                2'b10:   ovalid <= 1'b0;
+                2'b01:   ovalid <= 1'b1;
+                2'b11:   ovalid <= 1'b1;
+                default: ovalid <= ovalid;
+            endcase
+
+            // 计数：+1（写）/ -1（补数读走）/ 0
+            case ({wr_en, load})
                 2'b10:   cnt <= cnt + 1'b1;
                 2'b01:   cnt <= cnt - 1'b1;
                 default: cnt <= cnt;

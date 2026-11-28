@@ -639,3 +639,47 @@ t_out(r,k,c) = c + 2(k+1) + r      // 每列 +2 拍，行 r 入口 +r 拍
    「最后一级 20 bit 加法 → 饱和比较 → 输出端口」9.02 ns（WNS −3.508）。
    再加一级 `MAC_OUT_REG` 才收敛到 +1.375 ns。最终流水：行缓冲输出 1 级 +
    MAC 输入 1 级 + 加法树中间 1 级 + MAC 输出 1 级，共 4 拍延迟，吞吐仍 1 像素/拍。
+
+---
+
+## 附录 D：反压、多核回归与实现（2026-11-28 补充）
+
+### D.1 输出反压
+
+原设计默认下游 `tready` 恒 1。接真实 DMA / 显示控制器时，下游一定会停，而 MAC 有 4 级流水，
+停上游后还有 4 个结果在路上 —— 没有缓冲就会丢数。处理：
+
+- `conv_win_top` 加参数 `USE_OUT_FIFO / FIFO_DEPTH=16 / FIFO_AW=4 / FIFO_RESERVE=8`，
+  在 MAC 与 `m_axis` 之间插 `axis_data_fifo`；
+- **提前反压**：`s_axis_tready = (fifo_level < FIFO_DEPTH - FIFO_RESERVE)`。
+  等 `full` 再停就晚了 4 拍，正好把 FIFO 写爆；留 8 个空位的余量覆盖在途级数。
+- FIFO 自身要有**寄存输出**（first-word-fall-through + 输出寄存器）：第一版是 RAM 组合读
+  直连端口，16:1 读 mux + 2 ns output delay 让 WNS 从 +1.375 掉到 −0.177。
+  加一级输出寄存器并做 read-during-pop（下游 ready 的同一拍从 RAM 补数），稳态不掉拍。
+
+验证：TB 用 `BP_TEST` + 16 bit LFSR（seed `16'hACE1`，约 75% 就绪）造随机反压，
+主侧驱动改成严格握手状态机（valid 挂起时 tdata/tlast 保持不变）。结果 **256/256 一致、协议 0 错**。
+
+### D.2 多核回归
+
+| 核 | 结果 |
+|---|---|
+| sobel_x / mean / random / edge_y / laplace | 全部 256/256 一致 |
+
+回归过程中抓到饱和器的一个真 bug：上限写成 `{1'b0, 16'h7FFF, 4'b0}`，拼出来是 32767 左移 4 位，
+比较永远不成立 —— **等于没做饱和**，超出 16 位的和直接截断。`random` 核（权重 −128..127）
+第一轮 6/256 错，硬件比期望小 65536，正好暴露这一点；sobel 核动态范围只有 ±1020，永远测不到。
+改成 `localparam signed [19:0] Y_HI = (1<<15)-1` 后全过。
+
+### D.3 实现结果（post-route）
+
+| 指标 | 数值 |
+|---|---|
+| WNS（含 I/O 端口） | −1.857 ns（18 端点，全部 FF → 输出端口） |
+| 内部 reg2reg WNS | **+0.692 ns**（0 违规） |
+| LUT / FF / DSP | 1070 / 771 / 9 |
+| bitstream | 已生成（未约束引脚，仅供流程验证） |
+
+结论：逻辑本身在 100 MHz 下收敛；I/O 端口的负 slack 来自「没有引脚约束」——
+clk 的 IBUF→BUFG 走线 1.97 ns、OBUF 在 −1L 慢速角 2.83 ns，都是工具随意放置的结果。
+上板前需要补 XDC（引脚、IOSTANDARD、板级时钟）再重评。

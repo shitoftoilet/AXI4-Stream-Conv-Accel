@@ -31,6 +31,7 @@ create_project sim_proj $PROJ -part xc7a35ticsg324-1L -force
 set RTL_FILES [list \
     "$ROOT/rtl/line_buffer_3x3.v" \
     "$ROOT/rtl/conv_mac_3x3.v" \
+    "$ROOT/rtl/axis_data_fifo.v" \
     "$ROOT/rtl/conv_win_top.v" \
 ]
 foreach f $RTL_FILES {
@@ -81,6 +82,14 @@ set_property top tb_conv_win [get_filesets sim_1]
 set_property top_lib xil_defaultlib [get_filesets sim_1]
 set_property -name {xsim.simulate.runtime} -value {all} -objects [get_filesets sim_1]
 
+# 反压测试：设置环境变量 BP=1 即可（编译加 `define BP_TEST，TB 换成随机 tready）
+if {[info exists ::env(BP)] && $::env(BP) eq "1"} {
+    set_property verilog_define {BP_TEST} [get_filesets sim_1]
+    puts "  模式: 反压测试（BP_TEST 已定义，TB 用随机 tready）"
+} else {
+    puts "  模式: 常规测试（下游 tready 恒 1）"
+}
+
 # ---------------------------------------------------------------------------
 # 运行
 # ---------------------------------------------------------------------------
@@ -97,11 +106,12 @@ launch_simulation
 #   现在目录统一叫 AXI4-Stream-Conv-Accel，纯 ASCII 路径直接跑，不需要拷到别处。
 # ---------------------------------------------------------------------------
 foreach d [list "$PROJ.sim/sim_1/behav/xsim" "$ROOT/build/sim_proj/sim_proj.sim/sim_1/behav/xsim"] {
-    set csv "$d/hw_out.csv"
-    if {[file exists $csv]} {
-        file copy -force $csv "$ROOT/tb/hw_out.csv"
-        puts "  仿真输出已复制: $ROOT/tb/hw_out.csv"
-        break
+    foreach name {hw_out.csv hw_out_bp.csv} {
+        set csv "$d/$name"
+        if {[file exists $csv]} {
+            file copy -force $csv "$ROOT/tb/$name"
+            puts "  仿真输出已复制: $ROOT/tb/$name"
+        }
     }
 }
 

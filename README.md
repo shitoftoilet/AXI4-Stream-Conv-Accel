@@ -14,8 +14,11 @@ AXI4-Stream 输入输出、行缓冲滑窗、9 点乘加阵列、16 位饱和输
 | 数值正确性 | ✅ 256 个输出 vs Python 模型，**0 个不匹配** |
 | AXI-Stream 协议检查 | ✅ TVALID 挂起时数据不变（T5 检查 PASS） |
 | 输出个数 | ✅ 16×16 图像 → 16×16 输出，数量精确 |
-| 综合/时序 | ✅ 100 MHz 收敛，WNS **+1.375 ns**（`build/synth_report.txt`） |
-| 资源占用 | ✅ 9 个 DSP48E1、1038 LUT、739 FF（xc7a35ticsg324-1L） |
+| 综合/时序 | ✅ 综合后 100 MHz 收敛 WNS **+1.375 ns**；布线后内部 reg2reg **+0.692 ns** |
+| 资源占用 | ✅ 9 个 DSP48E1、1070 LUT、771 FF（xc7a35ticsg324-1L，post-route） |
+| 输出反压 | ✅ 随机 tready 下 256/256 数值一致（§6.2） |
+| 多核验证 | ✅ sobel_x / mean / random / edge_y / laplace 全部 256/256 一致（§6.3） |
+| 实现（opt/place/route/bit） | ✅ 流程跑通并出 bit；I/O 端口时序因未约束引脚不收敛，见 §6.4 |
 
 仿真/综合都在 G 盘跑，不再复制到 C 盘（详见 §5.2）。
 
@@ -170,33 +173,94 @@ python tb/Python/compare.py
 
 ---
 
-## 六、综合与时序（已完成）
+## 六、综合、时序与验证
+
+### 6.1 综合与时序（PIPE 对比）
 
 `run_synth.tcl` 会把 PIPE=1 与 PIPE=0 各综合一遍，并自动汇总到 `build/synth_report.txt`。
-约束：100 MHz（10 ns）+ 输入/输出 delay 各 2 ns，器件 xc7a35ticsg324-1L。
+约束：100 MHz（10 ns）+ 输入/输出 delay 各 2 ns，器件 xc7a35ticsg324-1L。下表是**带输出 FIFO** 的最终版：
 
 | 配置 | WNS (ns) | TNS (ns) | 失败端点 | LUT | FF | DSP48E1 |
 |---|---|---|---|---|---|---|
-| PIPE=1（加法树中间打拍 + 输出打拍） | **+1.375** | 0.000 | 0 | 1038 | 739 | 9 |
-| PIPE=0（纯组合加法树） | −2.640 | −42.237 | 16 | 1058 | 699 | 9 |
+| PIPE=1（加法树中间打拍 + 输出打拍 + 输出 FIFO） | **+1.375** | 0.000 | 0 | 1107 | 771 | 9 |
+| PIPE=0（纯组合加法树 + 输出 FIFO） | −2.785 | −44.527 | 16 | 1125 | 731 | 9 |
 
 三条可以直接写进报告的结论：
 
-1. **流水线把 100 MHz 从「差 2.6 ns」变成「余量 1.4 ns」**，代价只有 40 个 FF；
+1. **流水线把 100 MHz 从「差 2.8 ns」变成「余量 1.4 ns」**，代价只有 40 个 FF；
    吞吐不变（仍 1 像素/拍），只多 1 拍延迟。
 2. **9 个 8×8 乘法全部进 DSP48E1（9/90）**。旧写法「取绝对值再条件取负」看起来省，
    综合后 DSP=0、乘法全落在 LUT 上（1783 LUT）；改成「两个操作数都显式扩成同宽 signed 再相乘」
-   之后 DSP 才推断出来，LUT 也降到 1038。**无符号×有符号混合乘法，想让工具上 DSP，
-   就得先统一符号性。**
+   之后 DSP 才推断出来。**无符号×有符号混合乘法，想让工具上 DSP，就得先统一符号性。**
 3. 加完寄存器后最差路径不再是「RAM 读 → 乘法 → 加法树」，而是
    「最后一级 20 bit 加法 → 饱和比较 → 输出端口」约 9 ns，所以 MAC 输出再打一拍
    （`MAC_OUT_REG`）是达标的关键；不加就只有 −3.5 ns。
 
-还没做的（1~2 小时能补）：
+### 6.2 输出反压（已完成）
 
-1. **反压测试**：把 `m_axis_tready` 改成随机模式，接上 `rtl/axis_data_fifo.v` 验证输出 FIFO。
-2. **多核测试**：`gen_stim.py` 里已定义 `mean`、`random` 两个核，改 `KERNEL_NAME` 重新生成即可批量验证。
-3. **上板**：只有综合后时序，还没跑 implementation / 生成 bitstream。
+MAC 是 4 级流水，下游一停，在途的 4 个结果没地方落，直接丢。所以
+`conv_win_top` 在 MAC 和 `m_axis` 之间插了一级 `axis_data_fifo`（DEPTH=16，加输出寄存器共 17 个字），
+并且**提前反压**：`s_axis_tready = (fifo_level < FIFO_DEPTH - FIFO_RESERVE)`，`FIFO_RESERVE=8`。
+不能等 `full` 再停 —— 那时 4 个在途结果已经把 FIFO 写爆。
+
+验证方式：TB 加 `` `ifdef BP_TEST ``，用 16 bit LFSR（seed `16'hACE1`）造随机 `m_axis_tready`（约 75% 就绪），
+主侧驱动改成严格按 `tvalid/tready` 握手的状态机（valid 挂起期间 `tdata/tlast` 保持不变），
+同一 seed 完全可复现。跑法：
+
+```
+set BP=1
+vivado -mode batch -source run_sim.tcl     # 输出 hw_out_bp.csv
+python tb/Python/compare.py tb/hw_out_bp.csv
+```
+
+结果：**256/256 数值一致，协议检查 0 错误**（sobel_x 与 laplace 两个核都跑过）。
+
+踩坑：FIFO 第一版是「RAM 组合读直连端口」，16:1 读 mux + 2 ns output delay
+让 WNS 从 +1.375 掉到 **−0.177**（17 个失败端点）。给 FIFO 加一级输出寄存器
+（read-during-pop，稳态不掉拍）后恢复 +1.375，代价 32 个 FF、69 个 LUT。
+
+### 6.3 多核数值验证（已完成）
+
+`gen_stim.py` 支持命令行选核，配合同一套 TB 就能批量回归：
+
+```
+python tb/Python/gen_stim.py laplace
+vivado -mode batch -source run_sim.tcl
+python tb/Python/compare.py
+```
+
+| 核 | 权重 | 结果 |
+|---|---|---|
+| sobel_x | `[[-1,0,1],[-2,0,2],[-1,0,1]]` | ✅ 256/256 |
+| mean | 全 1 | ✅ 256/256 |
+| random | `rng(777)` 的 −128..127 | ✅ 256/256 |
+| edge_y | `[[-1,-2,-1],[0,0,0],[1,2,1]]` | ✅ 256/256 |
+| laplace | `[[0,1,0],[1,-4,1],[0,1,0]]` | ✅ 256/256 |
+
+**这一步抓到一个真 bug**：`random` 核第一轮 6/256 不匹配，硬件输出比期望小整整 65536。
+根因在饱和器：`y_hi` 写成 `{1'b0, 16'h7FFF, 4'b0}`，拼出来是 32767 左移 4 位（≈2^19），
+比较永远不成立 —— 等于**根本没做饱和**，超出 16 位的和直接截断成补码。
+sobel 核的动态范围只有 ±1020，所以一直没暴露。改成 `localparam signed [19:0] Y_HI = 32767;`
+之后 5 个核全过。教训：**验证用例的数值范围必须覆盖饱和边界**，否则等于没测。
+
+### 6.4 实现（post-route）
+
+`run_impl.tcl` 走完 synth → opt → place → route → bitstream，结果写入 `build/impl_summary.txt`：
+
+| 指标 | 数值 |
+|---|---|
+| post-route WNS（含 I/O 端口） | **−1.857 ns**（18 个违规端点，全部是 FF → 输出端口） |
+| post-route 内部 reg2reg WNS | **+0.692 ns**（0 个违规） |
+| LUT / FF / DSP | 1070 / 771 / 9 |
+| 最差内部路径 | `u_mac.wgt_q_reg[59] → u_mac.sbm_d1_reg[17]`（乘法 → 加法树一级） |
+
+**怎么读这个 −1.857**：本工程没有引脚约束，`clk` 的 IBUF→BUFG 走线是工具随便放的（这里 1.97 ns），
+输出 OBUF 在 −1L 慢速角又是 2.83 ns，叠上 2 ns output delay，FF→端口这条路就差了 1.9 ns。
+它不代表逻辑跑不到 100 MHz —— **内部 reg2reg 是 +0.692 ns，全部收敛**。
+真上板要配 XDC（引脚 + IOSTANDARD + 板级时钟），然后重新评估 I/O 时序。
+
+bitstream 已生成（`build/impl/conv_accel.bit`，2.09 MB），但 NSTD-1 / UCIO-1 被降级为警告，
+**只能证明流程跑通，不能直接烧板**。
 
 ---
 
@@ -223,8 +287,8 @@ rtl/
 ├── line_buffer_3x3.v     3 行行缓冲 + 窗口越界判断
 ├── conv_mac_3x3.v        9 点乘加 + 加法树 + 饱和 + 可选流水线
 ├── conv_win_top.v        顶层：AXIS 输入 → 行缓冲 → MAC → 输出
-├── axis_data_fifo.v      AXIS 同步 FIFO（备用，做反压测试用）
-└── axis_register_slice.v AXIS 打拍切片（备用）
+├── axis_data_fifo.v      AXIS 同步 FIFO（寄存输出，已接入输出侧，DEPTH=16）
+└── axis_register_slice.v AXIS 打拍切片（讲解用，未接入数据通路）
 
 tb/
 ├── Python/
@@ -242,6 +306,7 @@ tb/
 run_sim.tcl               Vivado 仿真脚本（主 TB）
 run_lb.tcl                Vivado 脚本：只测行缓冲（排查窗口问题最快）
 run_synth.tcl             Vivado 脚本：PIPE=1/0 综合 + 时序/资源对比
+run_impl.tcl              Vivado 脚本：opt/place/route + bitstream + post-route 时序
 build/                    所有 Vivado 产物（工程、报告、日志），见 §5.2
 方案_AXI4-Stream_3x3_卷积脉动阵列.md   完整方案文档（含文献依据）
 ```
@@ -261,5 +326,7 @@ build/                    所有 Vivado 产物（工程、报告、日志），�
 | Vivado 读不到脚本 | 目录名含 U+2011 连字符，ANSI 转换后变 `?` | 目录名改成纯 ASCII `AXI4-Stream-Conv-Accel`（§5.2） |
 | 加了输出寄存器后 **0 个输出**，`tb_lb` 也是 0 窗口 | `line_buffer_3x3.v` 里 `win_valid` 被 `assign` 两次（主语句 + generate 分支），wire 双驱动 → X | 只保留 generate 里的驱动，中间信号 `win_valid_c / win_last_c` 各定义一次 |
 | 256 个结果全是错的，数值正好是正确值的 **256 倍** | `a_s` 拼接写成了 `{1'b0, a, 8'b0}`，把像素放到了 bit[15:8]，等于左移 8 位 | 改成 `{{(PW-1-A_W){1'b0}}, 1'b0, a}`；改完立刻用 `compare.py` 复验 |
-| 综合 DSP = 0，乘法全在 LUT 上 | 「取绝对值 + 条件取负」让工具放弃 DSP 推断 | 两个操作数显式扩成同宽 signed 再乘（§六第 2 条） |
+| 综合 DSP = 0，乘法全在 LUT 上 | 「取绝对值 + 条件取负」让工具放弃 DSP 推断 | 两个操作数显式扩成同宽 signed 再乘（§6.1 第 2 条） |
 | WNS = −3.508 ns（100 MHz 不收敛） | 饱和比较 + 输出端口在同一个组合段里，9.02 ns | 加 `MAC_OUT_REG`，饱和结果再打一拍 |
+| random 核 6/256 错，硬件值比期望小 65536 | 饱和上限写成 `{1'b0, 16'h7FFF, 4'b0}`，实际是 32767<<4，比较永不成立 → 没饱和，超范围就截断 | `localparam signed [19:0] Y_HI = (1<<15)-1`（§6.3） |
+| 加了输出 FIFO 后 WNS 从 +1.375 掉到 −0.177 | FIFO 的 RAM 组合读 + 16:1 mux 直接驱动 m_axis 端口 | FIFO 加一级输出寄存器，read-during-pop 不掉拍（§6.2） |

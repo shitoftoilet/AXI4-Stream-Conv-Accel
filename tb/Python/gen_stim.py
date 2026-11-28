@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 import os
+import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,8 +51,10 @@ KERNELS = {
     "sobel_x": np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=np.int64),
     "mean": np.ones((3, 3), dtype=np.int64),
     "random": np.random.default_rng(777).integers(-128, 128, size=(3, 3)),
+    "edge_y": np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=np.int64),
+    "laplace": np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=np.int64),
 }
-KERNEL_NAME = "sobel_x"
+KERNEL_NAME = "sobel_x"      # 默认；可以用命令行参数覆盖，见 main()
 
 
 def sat16(v: int) -> int:
@@ -101,6 +104,15 @@ def build_stream(img: np.ndarray):
 
 
 def main():
+    global KERNEL_NAME
+    if len(sys.argv) > 1:
+        name = sys.argv[1]
+        if name not in KERNELS:
+            print(f"[ERROR] 未知核: {name}")
+            print(f"        可选: {', '.join(KERNELS)}")
+            return 1
+        KERNEL_NAME = name
+
     img = make_image()
     W = KERNELS[KERNEL_NAME]
     ref = reference(img, W)
@@ -146,7 +158,8 @@ def main():
     print("期望输出前 3 行:")
     for i in range(min(3, ref.shape[0])):
         print("  ", ref[i][:8])
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -27,6 +27,7 @@ foreach PIPE_VAL {1 0} {
     add_files -norecurse [list \
         "$ROOT/rtl/line_buffer_3x3.v" \
         "$ROOT/rtl/conv_mac_3x3.v" \
+        "$ROOT/rtl/axis_data_fifo.v" \
         "$ROOT/rtl/conv_win_top.v" \
     ]
 

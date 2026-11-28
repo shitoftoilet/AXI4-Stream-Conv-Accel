@@ -139,13 +139,11 @@ module conv_mac_3x3 #(
     //   下限 = -2^(Y_W-1)    = -32768
     //   在 ACC_W 位宽下表示：高位符号扩展 + 低位数据
     //-------------------------------------------------------------------------
-    localparam [ACC_W-1:0] Y_HI_BITS = (1 << (Y_W-1)) - 1;   // 0x7FFF
-    localparam [ACC_W-1:0] Y_LO_BITS = (1 << (Y_W-1));       // 0x8000（补码即 -32768）
-
-    wire signed [ACC_W-1:0] y_hi = $signed({1'b0, Y_HI_BITS[Y_W-1:0],
-                                            {(ACC_W-Y_W){1'b0}}});
-    wire signed [ACC_W-1:0] y_lo = -$signed({1'b0, Y_LO_BITS[Y_W-1:0],
-                                             {(ACC_W-Y_W){1'b0}}});
+    //   注意位宽：不能写 {1'b0, 0x7FFF, 4'b0} —— 那是「32767 左移 4 位」，
+    //   拼出来接近 2^19，比较永远不成立，等于没做饱和。
+    //   直接把整数常量声明成 ACC_W 位有符号数最省事。
+    localparam signed [ACC_W-1:0] Y_HI = (1 << (Y_W-1)) - 1;   // +32767
+    localparam signed [ACC_W-1:0] Y_LO = -(1 << (Y_W-1));      // -32768
 
     //-------------------------------------------------------------------------
     // 流水线 1：加法树中间结果打一拍
@@ -187,8 +185,8 @@ module conv_mac_3x3 #(
     endgenerate
 
     wire signed [Y_W-1:0] sat_stage =
-        (sum_stage > y_hi) ? y_hi[Y_W-1:0] :
-        (sum_stage < y_lo) ? y_lo[Y_W-1:0] :
+        (sum_stage > Y_HI) ? Y_HI[Y_W-1:0] :
+        (sum_stage < Y_LO) ? Y_LO[Y_W-1:0] :
                              sum_stage[Y_W-1:0];
 
     //-------------------------------------------------------------------------

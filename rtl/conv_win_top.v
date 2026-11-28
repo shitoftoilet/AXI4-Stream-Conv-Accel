@@ -43,7 +43,11 @@ module conv_win_top #(
     parameter PIPE  = 1,
     parameter LB_OUT_REG = 1,      // 行缓冲输出打一拍（时序优化）
     parameter MAC_IN_REG = 1,      // MAC 输入打一拍（时序优化 + 助 DSP 推断）
-    parameter MAC_OUT_REG = 1      // MAC 饱和结果打一拍（切断到输出端口的长路径）
+    parameter MAC_OUT_REG = 1,     // MAC 饱和结果打一拍（切断到输出端口的长路径）
+    parameter USE_OUT_FIFO = 1,    // 1 = MAC 后接输出 FIFO，支持下游反压
+    parameter FIFO_DEPTH = 16,     // 输出 FIFO 深度（必须是 2 的幂）
+    parameter FIFO_AW    = 4,      // = $clog2(FIFO_DEPTH)
+    parameter FIFO_RESERVE = 8     // 提前反压阈值：剩余空位 <= RESERVE 就停上游
 ) (
     input  wire            clk,
     input  wire            rst_n,
@@ -90,16 +94,12 @@ module conv_win_top #(
         .win_last (win_last)
     );
 
-    //-------------------------------------------------------------------------
-    // 行缓冲是组合读，所以 s_axis_tready 直接接 1：内部无排队
-    //   这意味着阵列必须每拍都能吞掉一个像素——本架构满足（吞吐 1/拍）。
-    //   若以后加了多级流水线导致反压，这里要改成带 FIFO 的版本。
-    //-------------------------------------------------------------------------
-    assign s_axis_tready = 1'b1;
-
     //=========================================================================
     // 9 点 MAC
     //=========================================================================
+    wire             mac_valid, mac_last;
+    wire [Y_W-1:0]   mac_data;
+
     conv_mac_3x3 #(
         .A_W    (A_W),
         .W_W    (W_W),
@@ -115,12 +115,58 @@ module conv_win_top #(
         .window   (win),
         .weight   (w_in),
         .in_last  (win_last),
-        .out_valid(m_axis_tvalid),
-        .out_value(m_axis_tdata),
-        .out_last (m_axis_tlast)
+        .out_valid(mac_valid),
+        .out_value(mac_data),
+        .out_last (mac_last)
     );
 
-    // 输出侧反压处理：本设计假设下游一直就绪（TB 中 m_axis_tready=1）。
-    // 若需要支持反压，在 MAC 后面接 axis_data_fifo（见 rtl/axis_data_fifo.v）。
+    //=========================================================================
+    // 输出侧：可选 FIFO + 反压
+    //-------------------------------------------------------------------------
+    // 为什么加了流水线就必须有 FIFO：
+    //   流水线让「输入」和「输出」之间隔了 4 拍。下游一停，这 4 个在途结果
+    //   没有地方落，直接丢。FIFO 用来吸收这段在途延迟 + 下游的短时停顿。
+    //
+    // 为什么不能用 full 才反压：
+    //   MAC 有 4 级流水，从「停上游」到「最后一个结果进 FIFO」还要 4 拍，
+    //   等 full 再停就已经写爆了。所以用「剩余空位 <= RESERVE」提前反压，
+    //   RESERVE 必须 >= 流水级数（这里取 8，留足余量）。
+    //
+    // 代价：反压生效时 s_axis_tready 会拉低，上游必须按 AXI-Stream 协议
+    //       保持数据不变（tb_conv_win.v 的 BP_TEST 模式专门验证这一点）。
+    //=========================================================================
+    generate
+        if (USE_OUT_FIFO == 1) begin : G_OUT_FIFO
+            wire             fifo_full, fifo_empty;
+            wire [FIFO_AW:0] fifo_level;
+
+            axis_data_fifo #(
+                .DW   (Y_W),
+                .DEPTH(FIFO_DEPTH),
+                .AW   (FIFO_AW)
+            ) u_ofifo (
+                .clk           (clk),
+                .rst_n         (rst_n),
+                .s_axis_tvalid (mac_valid),
+                .s_axis_tready (),
+                .s_axis_tdata  (mac_data),
+                .s_axis_tlast  (mac_last),
+                .m_axis_tvalid (m_axis_tvalid),
+                .m_axis_tready (m_axis_tready),
+                .m_axis_tdata  (m_axis_tdata),
+                .m_axis_tlast  (m_axis_tlast),
+                .full          (fifo_full),
+                .empty         (fifo_empty),
+                .level         (fifo_level)
+            );
+
+            assign s_axis_tready = (fifo_level < (FIFO_DEPTH - FIFO_RESERVE));
+        end else begin : G_NO_FIFO
+            assign s_axis_tready = 1'b1;
+            assign m_axis_tvalid = mac_valid;
+            assign m_axis_tdata  = mac_data;
+            assign m_axis_tlast  = mac_last;
+        end
+    endgenerate
 
 endmodule

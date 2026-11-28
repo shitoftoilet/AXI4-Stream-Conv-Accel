@@ -46,7 +46,7 @@ module tb_conv_win;
     reg                  s_axis_tlast;
 
     wire                 m_axis_tvalid;
-    reg                  m_axis_tready;
+    wire                 m_axis_tready;
     wire [Y_W-1:0]       m_axis_tdata;
     wire                 m_axis_tlast;
 
@@ -112,42 +112,60 @@ module tb_conv_win;
     //   GAP = 0 全速；GAP > 0 表示每发一个数后停 GAP 拍（模拟上游抖动）
     //   这份 TB 用 GAP=0，保证时序简单；另一个 TB 可测 GAP>0
     //-------------------------------------------------------------------------
-    integer i;
+    //-------------------------------------------------------------------------
+    // 下游 ready 产生
+    //   默认恒 1；编译时加 `BP_TEST` 定义则用 LFSR 造随机反压（约 3/4 就绪）
+    //   同一 seed -> 同一序列，结果可复现
+    //-------------------------------------------------------------------------
+`ifdef BP_TEST
+    reg [15:0] lfsr;
+    initial lfsr = 16'hACE1;
+    always @(posedge clk) begin
+        if (!rst_n) lfsr <= 16'hACE1;
+        else        lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
+    end
+    assign m_axis_tready = lfsr[15] | lfsr[6];
+`else
+    assign m_axis_tready = 1'b1;
+`endif
+
+    //-------------------------------------------------------------------------
+    // 激励驱动（AXI4-Stream 主侧，严格按协议）
+    //
+    //   原来那版是「每拍无脑送一个数」，只在 tready 恒 1 时才成立。
+    //   现在改成状态机：valid 拉高后一直保持，直到 tready 为高（握手）才换下一个数，
+    //   反压期间 tdata/tlast 保持不变 —— 这正是 AXI-Stream 对 master 的要求。
+    //-------------------------------------------------------------------------
     reg [ADDR_W-1:0] drv_idx;
+    integer          i;
 
-    //-------------------------------------------------------------------------
-    // AXI4-Stream 主侧驱动（简化：tready 恒 1，所以每拍送一个数）
-    //
-    // 协议要点：
-    //   - TVALID 拉高后，在 TREADY 为低期间必须保持 TVALID/TDATA/TLAST 不变
-    //   - 握手成功（TVALID & TREADY 同一拍为高）才换下一个数
-    //
-    // 由于本设计 s_axis_tready 恒为 1，等价于每拍送一个数。
-    // 用 negedge 更新，保证 posedge 时 TB 与 DUT 看到的信号一致。
-    //-------------------------------------------------------------------------
-    initial begin
-        s_axis_tvalid = 0;
-        s_axis_tdata  = 0;
-        s_axis_tlast  = 0;
-        drv_idx       = 0;
-
-        wait (rst_n === 1'b1);
-        repeat (3) @(posedge clk);
-
-        for (i = 0; i < N_STREAM; i = i + 1) begin
-            @(negedge clk);
-            s_axis_tvalid = 1'b1;
-            s_axis_tdata  = stim_mem[i];
-            s_axis_tlast  = last_mem[i];
-            @(negedge clk);
-            // 此时已过一个 posedge，握手发生
-            s_axis_tvalid = 1'b0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s_axis_tvalid <= 1'b0;
+            s_axis_tdata  <= {A_W{1'b0}};
+            s_axis_tlast  <= 1'b0;
+            drv_idx       <= {ADDR_W{1'b0}};
+        end else if (!s_axis_tvalid) begin
+            if (drv_idx < N_STREAM) begin
+                s_axis_tvalid <= 1'b1;
+                s_axis_tdata  <= stim_mem[drv_idx];
+                s_axis_tlast  <= last_mem[drv_idx];
+            end
+        end else if (s_axis_tready) begin
+            // 握手成功 -> 换下一个数
+            drv_idx <= drv_idx + 1'b1;
+            if ((drv_idx + 1'b1) < N_STREAM) begin
+                s_axis_tdata <= stim_mem[drv_idx + 1'b1];
+                s_axis_tlast <= last_mem[drv_idx + 1'b1];
+            end else begin
+                s_axis_tvalid <= 1'b0;
+            end
         end
+    end
 
-        s_axis_tvalid = 0;
-        s_axis_tdata  = 0;
-        s_axis_tlast  = 0;
-
+    initial begin
+        wait (rst_n === 1'b1);
+        wait (drv_idx == N_STREAM);
         repeat (30) @(posedge clk);
         $display("[TB] 激励发送完毕，共 %0d 拍", N_STREAM);
     end
@@ -155,7 +173,11 @@ module tb_conv_win;
     //-------------------------------------------------------------------------
     // 输出收集
     //-------------------------------------------------------------------------
+`ifdef BP_TEST
+    `define OUT_FILE "hw_out_bp.csv"
+`else
     `define OUT_FILE "hw_out.csv"
+`endif
     integer out_fd;
     integer out_cnt;
     integer out_col;
@@ -164,7 +186,6 @@ module tb_conv_win;
         out_fd  = $fopen(`OUT_FILE, "w");
         out_cnt = 0;
         out_col = 0;
-        m_axis_tready = 1;              // 本 TB 下游始终就绪
         if (out_fd == 0) begin
             $display("[TB] ERROR: 无法打开输出文件 %s", `OUT_FILE);
             $finish;
@@ -215,21 +236,27 @@ module tb_conv_win;
     // 结束与报告
     //-------------------------------------------------------------------------
     initial begin
-        #(20 * 1000);                   // 超时保护
+        #(30 * 1000);                   // 超时保护（反压模式会跑得久一些）
         $display("[TB] 超时退出");
         $finish;
     end
 
     initial begin
-        // 等激励结束 + 排空
+        // 等所有结果收齐再结算（反压模式下排空时间不确定，不能用固定拍数）
         @(posedge rst_n);
-        repeat (N_STREAM * 3 + 200) @(posedge clk);
+        wait (out_cnt == N_OUT);
+        repeat (30) @(posedge clk);
 
         $fclose(out_fd);
         $display("");
         $display("============ 仿真结果 ============");
         $display("  发送状态数 : %0d", N_STREAM);
         $display("  接收结果数 : %0d (期望 %0d)", out_cnt, N_OUT);
+`ifdef BP_TEST
+        $display("  下游反压   : 随机 (LFSR, 约 75%% 就绪)");
+`else
+        $display("  下游反压   : 恒 ready");
+`endif
         $display("  协议错误数 : %0d", proto_err);
         if (proto_err == 0) $display("  协议检查   : PASS");
         else                $display("  协议检查   : FAIL");
